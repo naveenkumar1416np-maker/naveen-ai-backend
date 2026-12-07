@@ -2,12 +2,7 @@
 package com.example.demo;
 
 import org.springframework.http.ResponseEntity;
-import org.springframework.web.bind.annotation.CrossOrigin;
-import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.bind.annotation.PostMapping;
-import org.springframework.web.bind.annotation.RequestBody;
-import org.springframework.web.bind.annotation.RequestMapping;
-import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.bind.annotation.*;
 import org.springframework.web.client.RestClient;
 
 import java.util.List;
@@ -18,16 +13,14 @@ import java.util.Map;
 @CrossOrigin(origins = "*")
 public class ChatController {
 
-    private final RestClient ollamaClient =
-            RestClient.create("http://localhost:11434");
+    private final RestClient groqClient =
+            RestClient.create("https://api.groq.com/openai/v1");
 
     private static final String SYSTEM_PROMPT =
             "You are Naveen AI, a helpful, friendly and intelligent AI assistant. "
             + "Your creator is Naveen. Always introduce yourself as Naveen AI. "
             + "Answer clearly and politely. "
-            + "Explain difficult topics in simple language. "
-            + "If asked about your underlying model, honestly say you use "
-            + "Qwen 2.5 running locally through Ollama.";
+            + "Explain difficult topics in simple language.";
 
     @GetMapping("/status")
     public String status() {
@@ -46,11 +39,17 @@ public class ChatController {
             );
         }
 
+        String apiKey = System.getenv("GROQ_API_KEY");
+
+        if (apiKey == null || apiKey.isBlank()) {
+            return ResponseEntity.status(503).body(
+                    Map.of("reply", "Groq API key is not configured.")
+            );
+        }
+
         try {
-
-            Map<String, Object> ollamaRequest = Map.of(
-                    "model", "qwen2.5:3b",
-
+            Map<String, Object> groqRequest = Map.of(
+                    "model", "openai/gpt-oss-20b",
                     "messages", List.of(
                             Map.of(
                                     "role", "system",
@@ -61,42 +60,35 @@ public class ChatController {
                                     "content", message
                             )
                     ),
-
                     "stream", false
             );
 
-            Map<?, ?> response = ollamaClient.post()
-                    .uri("/api/chat")
-                    .body(ollamaRequest)
+            Map<?, ?> response = groqClient.post()
+                    .uri("/chat/completions")
+                    .header("Authorization", "Bearer " + apiKey)
+                    .body(groqRequest)
                     .retrieve()
                     .body(Map.class);
 
-            if (response == null || response.get("message") == null) {
-                throw new RuntimeException("Empty response from Ollama");
-            }
+            List<?> choices = (List<?>) response.get("choices");
 
-            Map<?, ?> aiMessage =
-                    (Map<?, ?>) response.get("message");
+            Map<?, ?> choice = (Map<?, ?>) choices.get(0);
+            Map<?, ?> aiMessage = (Map<?, ?>) choice.get("message");
 
             String reply = (String) aiMessage.get("content");
 
-            if (reply == null || reply.trim().isEmpty()) {
-                throw new RuntimeException("Empty AI reply");
+            if (reply == null || reply.isBlank()) {
+                throw new RuntimeException("Empty AI response");
             }
 
-            return ResponseEntity.ok(
-                    Map.of("reply", reply)
-            );
+            return ResponseEntity.ok(Map.of("reply", reply));
 
         } catch (Exception e) {
-
             e.printStackTrace();
 
             return ResponseEntity.status(503).body(
-                    Map.of(
-                            "reply",
-                            "Unable to connect to Ollama. Please check whether Ollama is running."
-                    )
+                    Map.of("reply",
+                            "Naveen AI is temporarily unavailable. Please try again.")
             );
         }
     }
