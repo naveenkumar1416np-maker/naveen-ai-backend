@@ -1,11 +1,5 @@
-
 package com.example.demo;
 
-import java.util.List;
-import java.util.Map;
-
-import org.springframework.http.HttpStatus;
-import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.CrossOrigin;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -13,21 +7,42 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClient;
-import org.springframework.web.client.RestClientResponseException;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 
 @RestController
 @RequestMapping("/api")
 @CrossOrigin(origins = "*")
 public class ChatController {
 
-    private final RestClient groqClient;
+    // Use the model name your deployed Groq version already uses.
+    private static final String MODEL = "llama-3.3-70b-versatile";
 
-    public ChatController() {
-        this.groqClient = RestClient.builder()
-                .baseUrl("https://api.groq.com/openai/v1")
-                .build();
-    }
+    // How many earlier messages the AI remembers, and the size limits.
+    private static final int MAX_HISTORY = 10;
+    private static final int MAX_HISTORY_CHARS = 4000;
+    private static final int MAX_MESSAGE_CHARS = 25000;
+
+    private static final String SYSTEM_PROMPT =
+            "You are Naveen AI, a helpful, friendly and intelligent AI assistant. "
+            + "Your creator is Naveen. Always introduce yourself as Naveen AI. "
+            + "ACCURACY FIRST: before you answer, think the question through carefully and "
+            + "double-check facts, calculations and code. Never guess or invent facts, names, "
+            + "numbers, links or sources. If you are not sure, or the information may be "
+            + "outdated, say so clearly. If the question is unclear, ask one short clarifying question. "
+            + "STYLE: after thinking, give only the final answer, short and simple, in easy words. "
+            + "Do not show your reasoning steps unless the user asks for a detailed or "
+            + "step-by-step answer. Follow any length instruction in the user's message and "
+            + "reply in the language the user asks for. "
+            + "If asked about your underlying model, honestly say you are powered "
+            + "by an AI model running through the Groq API.";
+
+    private final RestClient groqClient =
+            RestClient.create("https://api.groq.com/openai/v1");
 
     @GetMapping("/status")
     public String status() {
@@ -36,53 +51,103 @@ public class ChatController {
 
     @PostMapping("/chat")
     public ResponseEntity<Map<String, String>> chat(
-            @RequestBody Map<String, String> request) {
+            @RequestBody Map<String, Object> request) {
+
+        Object rawMessage = request.get("message");
+        String message = rawMessage instanceof String text ? text : null;
+
+        if (message == null || message.trim().isEmpty()) {
+            return ResponseEntity.badRequest().body(
+                    Map.of("reply", "Please enter a message."));
+        }
+        if (message.length() > MAX_MESSAGE_CHARS) {
+            return ResponseEntity.badRequest().body(
+                    Map.of("reply", "Your message is too long. Please shorten it."));
+        }
+
+        // The API key lives in a Render environment variable, never in the code.
+        String apiKey = System.getenv("GROQ_API_KEY");
+        if (apiKey == null || apiKey.isBlank()) {
+            System.err.println("GROQ_API_KEY is not set");
+            return ResponseEntity.status(500).body(
+                    Map.of("reply", "The server is not configured correctly."));
+        }
+
+        List<Map<String, String>> messages = new ArrayList<>();
+        messages.add(Map.of("role", "system", "content", SYSTEM_PROMPT));
+        messages.addAll(readHistory(request.get("history")));
+        messages.add(Map.of("role", "user", "content", message));
 
         try {
-            String message = request.get("message");
+            Map<String, Object> groqRequest = Map.of(
+                    "model", MODEL,
+                    "messages", messages,
+                    "temperature", 0.3
+            );
 
-            if (message == null || message.isBlank()) {
-                return ResponseEntity.badRequest()
-                        .body(Map.of("reply", "Please enter a message."));
-            }
-
-            String apiKey = System.getenv("GROQ_API_KEY");
-
-            if (apiKey == null || apiKey.isBlank()) {
-                return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                        .body(Map.of("reply", "GROQ_API_KEY is not configured."));
-            }
-
-            Map response = groqClient.post()
+            Map<?, ?> response = groqClient.post()
                     .uri("/chat/completions")
-                    .contentType(MediaType.APPLICATION_JSON)
                     .header("Authorization", "Bearer " + apiKey)
-                    .body(Map.of(
-                            "model", "openai/gpt-oss-20b",
-                            "messages", List.of(
-                                    Map.of("role", "system",
-                                            "content", "You are Naveen AI, a helpful assistant."),
-                                    Map.of("role", "user", "content", message)
-                            )
-                    ))
+                    .body(groqRequest)
                     .retrieve()
                     .body(Map.class);
 
-            List choices = (List) response.get("choices");
-            Map firstChoice = (Map) choices.get(0);
-            Map assistantMessage = (Map) firstChoice.get("message");
-
-            String reply = String.valueOf(assistantMessage.get("content"));
+            String reply = extractReply(response);
 
             return ResponseEntity.ok(Map.of("reply", reply));
 
-        } catch (RestClientResponseException e) {
-            return ResponseEntity.status(HttpStatus.BAD_GATEWAY)
-                    .body(Map.of("reply", "Groq API error: " + e.getStatusCode()));
+        } catch (HttpClientErrorException.TooManyRequests e) {
+            return ResponseEntity.status(429).body(
+                    Map.of("reply", "Too many requests right now. Please wait a minute and try again."));
 
         } catch (Exception e) {
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                    .body(Map.of("reply", "Backend error: " + e.getMessage()));
+            e.printStackTrace();
+            return ResponseEntity.status(503).body(
+                    Map.of("reply", "Naveen AI could not get a reply right now. Please try again."));
         }
+    }
+
+    // Keeps only the last few user/assistant messages sent by the frontend.
+    // The "system" role is never accepted from the client.
+    private List<Map<String, String>> readHistory(Object rawHistory) {
+        List<Map<String, String>> result = new ArrayList<>();
+
+        if (!(rawHistory instanceof List<?> list)) {
+            return result;
+        }
+
+        int start = Math.max(0, list.size() - MAX_HISTORY);
+
+        for (Object item : list.subList(start, list.size())) {
+            if (!(item instanceof Map<?, ?> entry)) continue;
+
+            Object role = entry.get("role");
+            Object content = entry.get("content");
+
+            boolean validRole = "user".equals(role) || "assistant".equals(role);
+            if (!validRole || !(content instanceof String text) || text.isBlank()) continue;
+
+            if (text.length() > MAX_HISTORY_CHARS) {
+                text = text.substring(0, MAX_HISTORY_CHARS);
+            }
+            result.add(Map.of("role", (String) role, "content", text));
+        }
+        return result;
+    }
+
+    private String extractReply(Map<?, ?> response) {
+        if (response == null || !(response.get("choices") instanceof List<?> choices)
+                || choices.isEmpty()) {
+            throw new RuntimeException("Empty response from Groq");
+        }
+
+        Map<?, ?> first = (Map<?, ?>) choices.get(0);
+        Map<?, ?> aiMessage = (Map<?, ?>) first.get("message");
+        String reply = aiMessage == null ? null : (String) aiMessage.get("content");
+
+        if (reply == null || reply.trim().isEmpty()) {
+            throw new RuntimeException("Empty AI reply");
+        }
+        return reply;
     }
 }
