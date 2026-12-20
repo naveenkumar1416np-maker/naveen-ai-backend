@@ -11,16 +11,23 @@ import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClient;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 @RestController
 @RequestMapping("/api")
 @CrossOrigin(origins = "*")
 public class ChatController {
 
-    // Use the model name your deployed Groq version already uses.
+    // Normal questions. Use the model name your deployed Groq version already uses.
     private static final String MODEL = "llama-3.3-70b-versatile";
+
+    // News, prices, scores, weather and other live questions. These Groq models
+    // search the web by themselves. "groq/compound-mini" is faster and cheaper,
+    // "groq/compound" can do several searches for one question.
+    private static final String SEARCH_MODEL = "groq/compound";
 
     // How many earlier messages the AI remembers, and the size limits.
     private static final int MAX_HISTORY = 10;
@@ -48,6 +55,30 @@ public class ChatController {
             + "Follow any length instruction in the user's message. "
             + "If asked about your underlying model, honestly say you are powered "
             + "by an AI model running through the Groq API.";
+
+    private static final String SEARCH_NOTE =
+            "For this question you can search the web. Use it to get the latest facts and do not rely "
+            + "on memory for news, prices, scores, weather or dates. Give a short answer with the key "
+            + "facts, mention the source name briefly (for example: according to The Hindu), and say "
+            + "so if sources disagree or you could not find reliable information. Do not paste long links.";
+
+    private static final String NO_SEARCH_NOTE =
+            "Live web search is not available right now. If the question needs current information, "
+            + "say clearly that you cannot check the latest news right now instead of guessing.";
+
+    // Words that mean the user wants current information.
+    private static final Pattern LIVE_ENGLISH = Pattern.compile(
+            "\\b(news|today|tonight|yesterday|tomorrow|latest|current|currently|right now"
+            + "|this week|this month|this year|score|scores|weather|price|prices|stock|stocks"
+            + "|election|result|results|trending|breaking|who won|release date|headlines)\\b"
+            + "|\\b20(2[5-9]|3[0-9])\\b",
+            Pattern.CASE_INSENSITIVE);
+
+    // Tanglish, Tamil and Hindi words for the same idea.
+    private static final List<String> LIVE_OTHER = List.of(
+            "inniki", "innaiku", "indru", "ippodhu", "ippothu", "seithi", "seidhi", "nethu", "naalai",
+            "இன்று", "இன்றைய", "செய்தி", "இப்போது", "தற்போது", "நேற்று", "நாளை",
+            "आज", "ताज़ा", "ताजा", "समाचार", "खबर", "अभी");
 
     private final RestClient groqClient =
             RestClient.create("https://api.groq.com/openai/v1");
@@ -87,20 +118,21 @@ public class ChatController {
         messages.add(Map.of("role", "user", "content", message));
 
         try {
-            Map<String, Object> groqRequest = Map.of(
-                    "model", MODEL,
-                    "messages", messages,
-                    "temperature", 0.3
-            );
+            String reply;
 
-            Map<?, ?> response = groqClient.post()
-                    .uri("/chat/completions")
-                    .header("Authorization", "Bearer " + apiKey)
-                    .body(groqRequest)
-                    .retrieve()
-                    .body(Map.class);
-
-            String reply = extractReply(response);
+            if (needsLiveInfo(questionPart(message))) {
+                try {
+                    reply = callGroq(apiKey, SEARCH_MODEL, withNote(messages, SEARCH_NOTE), false);
+                } catch (HttpClientErrorException.TooManyRequests e) {
+                    throw e;
+                } catch (Exception e) {
+                    // Search failed: answer honestly without it instead of failing the chat.
+                    System.err.println("Web search model failed: " + e.getMessage());
+                    reply = callGroq(apiKey, MODEL, withNote(messages, NO_SEARCH_NOTE), true);
+                }
+            } else {
+                reply = callGroq(apiKey, MODEL, messages, true);
+            }
 
             return ResponseEntity.ok(Map.of("reply", reply));
 
@@ -113,6 +145,55 @@ public class ChatController {
             return ResponseEntity.status(503).body(
                     Map.of("reply", "Naveen AI could not get a reply right now. Please try again."));
         }
+    }
+
+    private String callGroq(String apiKey, String model,
+                            List<Map<String, String>> messages, boolean useTemperature) {
+
+        Map<String, Object> body = new HashMap<>();
+        body.put("model", model);
+        body.put("messages", messages);
+        if (useTemperature) {
+            body.put("temperature", 0.3);
+        }
+
+        Map<?, ?> response = groqClient.post()
+                .uri("/chat/completions")
+                .header("Authorization", "Bearer " + apiKey)
+                .body(body)
+                .retrieve()
+                .body(Map.class);
+
+        return extractReply(response);
+    }
+
+    // Adds one extra system instruction right after the main system prompt.
+    private List<Map<String, String>> withNote(List<Map<String, String>> messages, String note) {
+        List<Map<String, String>> copy = new ArrayList<>(messages);
+        copy.add(1, Map.of("role", "system", "content", note));
+        return copy;
+    }
+
+    // The frontend wraps the question as "...User message: <question>" and may add an
+    // attached file after it. Only the question itself decides if we search the web.
+    private String questionPart(String message) {
+        int start = message.indexOf("User message:");
+        String text = start >= 0 ? message.substring(start + "User message:".length()) : message;
+        int file = text.indexOf("\n\nAttached file (");
+        return file >= 0 ? text.substring(0, file) : text;
+    }
+
+    private boolean needsLiveInfo(String question) {
+        if (LIVE_ENGLISH.matcher(question).find()) {
+            return true;
+        }
+        String lower = question.toLowerCase();
+        for (String word : LIVE_OTHER) {
+            if (lower.contains(word)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // Keeps only the last few user/assistant messages sent by the frontend.
